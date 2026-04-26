@@ -12,103 +12,99 @@ app.use(cors());
 const API_KEY = process.env.BINANCE_API_KEY;
 const SECRET_KEY = process.env.BINANCE_SECRET_KEY;
 const BASE_URL = 'https://api.binance.com';
-
-// Tu wallet USDT para recibir pagos (desde variables de entorno)
-const TU_WALLET_USDT = process.env.TU_WALLET_USDT || "TU_WALLET_AQUI";
+const TU_WALLET_USDT = process.env.TU_WALLET_USDT;
 
 // ==================== HEALTH CHECK ====================
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// ==================== CREAR ORDEN DE DEPÓSITO ====================
-app.post('/api/binance/deposit', async (req, res) => {
+// ==================== TEST BINANCE CONNECTION ====================
+app.get('/api/test-binance', async (req, res) => {
   try {
-    const { userId, amount } = req.body;
-    
-    if (!userId || !amount || amount <= 0) {
-      return res.status(400).json({ success: false, error: 'Parámetros inválidos' });
-    }
-    
     const timestamp = Date.now();
-    const orderId = `DEP_${userId}_${timestamp}`;
+    const params = { timestamp: timestamp, recvWindow: 60000 };
+    const queryString = Object.keys(params).sort().map(key => `${key}=${params[key]}`).join('&');
+    const signature = crypto.createHmac('sha512', SECRET_KEY).update(queryString).digest('hex');
     
-    // Obtener dirección de depósito de Binance
-    const params = {
-      timestamp: timestamp,
-      recvWindow: 60000,
-      coin: 'USDT',
-      network: 'TRC20'
-    };
-    
-    const queryString = Object.keys(params)
-      .sort()
-      .map(key => `${key}=${params[key]}`)
-      .join('&');
-    
-    const signature = crypto
-      .createHmac('sha512', SECRET_KEY)
-      .update(queryString)
-      .digest('hex');
-    
-    const response = await axios.post(
-      `${BASE_URL}/sapi/v1/capital/deposit/address?${queryString}&signature=${signature}`,
-      {},
+    const response = await axios.get(
+      `${BASE_URL}/sapi/v1/account?${queryString}&signature=${signature}`,
       { headers: { 'X-MBX-APIKEY': API_KEY } }
     );
     
+    res.json({ success: true, message: 'Conexión Binance exitosa' });
+  } catch (error) {
+    console.error('Error:', error.response?.data || error.message);
+    res.status(500).json({ success: false, error: error.response?.data || error.message });
+  }
+});
+
+// ==================== CREAR ORDEN DE DEPÓSITO ====================
+app.post('/api/binance/deposit', async (req, res) => {
+  try {
+    const { userId } = req.body;
+    
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'userId requerido' });
+    }
+    
     res.json({
       success: true,
-      orderId: orderId,
-      walletAddress: response.data.address,
-      amount: amount,
-      currency: 'USDT'
+      walletAddress: TU_WALLET_USDT,
+      network: 'TRC20',
+      memo: `CLUB-${userId}`,
+      minAmount: 1,
+      instructions: 'Envía USDT a esta wallet incluyendo el MEMO exacto'
     });
     
   } catch (error) {
-    console.error('Error:', error.response?.data || error.message);
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// ==================== VERIFICAR PAGO ====================
-app.get('/api/binance/check-payment/:orderId', async (req, res) => {
+// ==================== VERIFICAR PAGOS ====================
+app.post('/api/binance/check-payment', async (req, res) => {
   try {
-    const { orderId } = req.params;
+    const { userId, desde } = req.body;
+    const desdeTimestamp = desde || Date.now() - 3600000;
     
-    const timestamp = Date.now();
     const params = {
-      timestamp: timestamp,
+      timestamp: Date.now(),
       recvWindow: 60000,
       coin: 'USDT',
       status: 1,
-      startTime: timestamp - 3600000
+      startTime: desdeTimestamp
     };
     
-    const queryString = Object.keys(params)
-      .sort()
-      .map(key => `${key}=${params[key]}`)
-      .join('&');
-    
-    const signature = crypto
-      .createHmac('sha512', SECRET_KEY)
-      .update(queryString)
-      .digest('hex');
+    const queryString = Object.keys(params).sort().map(key => `${key}=${params[key]}`).join('&');
+    const signature = crypto.createHmac('sha512', SECRET_KEY).update(queryString).digest('hex');
     
     const response = await axios.get(
       `${BASE_URL}/sapi/v1/capital/deposit/hisrec?${queryString}&signature=${signature}`,
       { headers: { 'X-MBX-APIKEY': API_KEY } }
     );
     
-    const payment = response.data.find(tx => tx.memo === orderId);
+    const memoEsperado = `CLUB-${userId}`;
+    const pagos = response.data.filter(tx => tx.memo === memoEsperado && tx.status === 1);
     
-    if (payment && payment.status === 1) {
-      res.json({ success: true, status: 'paid', amount: parseFloat(payment.amount) });
-    } else {
-      res.json({ success: true, status: 'pending' });
+    let totalAmount = 0;
+    for (const pago of pagos) {
+      totalAmount += parseFloat(pago.amount);
     }
     
+    res.json({
+      success: true,
+      payments: pagos.map(p => ({
+        amount: parseFloat(p.amount),
+        txId: p.txId,
+        insertTime: p.insertTime,
+        status: 'completed'
+      })),
+      totalAmount: totalAmount
+    });
+    
   } catch (error) {
+    console.error('Error:', error.response?.data || error.message);
     res.status(500).json({ success: false, error: error.message });
   }
 });
@@ -120,6 +116,13 @@ app.post('/api/binance/withdraw', async (req, res) => {
     
     if (!userId || !amount || !walletAddress) {
       return res.status(400).json({ success: false, error: 'Parámetros inválidos' });
+    }
+    
+    if (amount < 1) {
+      return res.status(400).json({ success: false, error: 'Monto mínimo: $1 USDT' });
+    }
+    if (amount > 10) {
+      return res.status(400).json({ success: false, error: 'Monto máximo temporal: $10 USDT' });
     }
     
     const commission = amount * 0.20;
@@ -136,15 +139,8 @@ app.post('/api/binance/withdraw', async (req, res) => {
       name: `WITHDRAW_${userId}_${timestamp}`
     };
     
-    const queryString = Object.keys(params)
-      .sort()
-      .map(key => `${key}=${params[key]}`)
-      .join('&');
-    
-    const signature = crypto
-      .createHmac('sha512', SECRET_KEY)
-      .update(queryString)
-      .digest('hex');
+    const queryString = Object.keys(params).sort().map(key => `${key}=${params[key]}`).join('&');
+    const signature = crypto.createHmac('sha512', SECRET_KEY).update(queryString).digest('hex');
     
     const response = await axios.post(
       `${BASE_URL}/sapi/v1/capital/withdraw/apply?${queryString}&signature=${signature}`,
@@ -156,7 +152,8 @@ app.post('/api/binance/withdraw', async (req, res) => {
       success: true,
       withdrawId: response.data.id,
       amountSent: amountToSend,
-      commission: commission
+      commission: commission,
+      message: `Retiro exitoso. Recibirás ${amountToSend} USDT`
     });
     
   } catch (error) {
@@ -165,9 +162,20 @@ app.post('/api/binance/withdraw', async (req, res) => {
   }
 });
 
-// ==================== INICIAR SERVIDOR ====================
+// ==================== GUARDAR WALLET DEL USUARIO ====================
+app.post('/api/binance/save-wallet', async (req, res) => {
+  try {
+    const { userId, walletAddress } = req.body;
+    // Guardar en Firebase (implementar después)
+    res.json({ success: true, message: 'Wallet guardada' });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`✅ Binance backend running on port ${PORT}`);
   console.log(`📍 Health: http://localhost:${PORT}/health`);
+  console.log(`📍 Test: http://localhost:${PORT}/api/test-binance`);
 });
